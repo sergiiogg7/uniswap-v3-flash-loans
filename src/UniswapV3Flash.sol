@@ -1,49 +1,87 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.24;
 
-import {IERC20} from "forge-std/interfaces/IERC20.sol";
-import {IUniswapV3Pool} from "@uniswap/v3-core/contracts/interfaces/IUniswapV3Pool.sol";
-import {IUniswapV3FlashCallback} from
-    "@uniswap/v3-core/contracts/interfaces/callback/IUniswapV3FlashCallback.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IUniswapV3Factory} from "@uniswap/v3-core/contracts/interfaces/IUniswapV3Factory.sol";
+import {IUniswapV3Pool} from "@uniswap/v3-core/contracts/interfaces/IUniswapV3Pool.sol";
+import {IUniswapV3FlashCallback} from "@uniswap/v3-core/contracts/interfaces/callback/IUniswapV3FlashCallback.sol";
 
 /// @title UniswapV3Flash — Flash Loan Example
 /// @author Blockchain Accelerator - Jose Cruz
-/// @notice Demonstrates Uniswap V3 flash loans.
+/// @notice Borrows from a Uniswap V3 pool and repays inside the same transaction. The caller pays the pool fee.
+/// @dev Educational project, not audited. The borrowed tokens are not used for anything: they are returned in the
+///      callback. The contract never needs funds of its own and keeps nothing of a loan. It has no owner and no rescue
+///      function: tokens sent to it directly cannot be recovered, and no loan ever spends them.
 ///
 /// ══════════════════════════════════════════════════════════════════════════════
 /// HOW UNISWAP V3 FLASH LOANS WORK
 /// ══════════════════════════════════════════════════════════════════════════════
 ///
-/// A flash loan lets you borrow ANY amount of tokens from a pool, use them,
-/// and repay them + a fee — all in ONE transaction. If you don't repay,
-/// the entire transaction reverts as if it never happened.
+/// A flash loan lets you borrow tokens from a pool, use them and repay them plus a fee, all in ONE transaction.
+/// If you don't repay, the entire transaction reverts as if it never happened.
 ///
-/// The flow is:
-///   1. Your contract calls pool.flash(recipient, amount0, amount1, data)
-///   2. The pool transfers the borrowed tokens to the recipient
-///   3. The pool calls uniswapV3FlashCallback(fee0, fee1, data) on msg.sender
-///   4. Inside the callback, you DO SOMETHING with the tokens (arbitrage, liquidation, etc.)
-///   5. You must transfer back (amount0 + fee0) of token0 and (amount1 + fee1) of token1
-///   6. If you don't repay enough, the pool reverts the entire transaction
+/// The flow here is:
+///   1. The caller approves this contract for the fee and calls `flash`
+///   2. This contract calls `pool.flash(recipient, amount0, amount1, data)`
+///   3. The pool transfers the borrowed tokens to this contract
+///   4. The pool calls `uniswapV3FlashCallback(fee0, fee1, data)` on this contract
+///   5. This contract returns the borrowed amounts and moves the fees from the caller to the pool
+///   6. The pool checks its balances: if anything is missing, everything reverts
 ///
 /// FEE CALCULATION:
-///   fee = borrowedAmount * poolFee / 1_000_000
-///   Example: Borrow 1000 USDC from a 0.3% pool → fee = 1000 * 3000 / 1_000_000 = 3 USDC
-///
-/// SECURITY:
-///   - ALWAYS verify the callback caller is the expected pool!
-///   - Otherwise, anyone could call your callback and drain your tokens.
-///
-contract UniswapV3Flash is IUniswapV3FlashCallback {
+///   fee = borrowedAmount * poolFee / 1_000_000, ROUNDED UP
+///   Example: borrow 1000 USDC from a 0.3% pool → fee = 3 USDC. Borrowing 1 wei costs 1 wei.
+contract UniswapV3Flash is IUniswapV3FlashCallback, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    /// @dev Pool fees are expressed in hundredths of a basis point: 3000 / 1_000_000 = 0.3 %
+    uint256 private constant FEE_DENOMINATOR = 1_000_000;
+
+    /// @dev What `flash` hands to the callback through the pool
+    struct FlashData {
+        address initiator; // who called `flash` and pays the fees
+        address token0; // pool tokens, sorted
+        address token1;
+        uint24 poolFee;
+        uint256 amount0; // borrowed amounts
+        uint256 amount1;
+    }
+
+    /// @notice The Uniswap V3 factory that decides which pools are genuine
+    /// @dev Uppercase on purpose: Foundry's linter wants SCREAMING_SNAKE_CASE for immutables, Slither wants mixedCase
+    // slither-disable-next-line naming-convention
     IUniswapV3Factory public immutable FACTORY;
 
-    error UnauthorizedCallback();
+    /// @notice An address argument was the zero address
+    error ZeroAddress();
+    /// @notice Both amounts to borrow were zero
+    error ZeroAmount();
+    /// @notice The two tokens are the same token
+    error IdenticalTokens();
+    /// @notice The factory has no pool for this pair and fee tier
     error InvalidPool();
+    /// @notice The pool has no liquidity in range, so it cannot lend
+    error NoLiquidity();
+    /// @notice The callback was not called by the pool described in its data
+    error UnauthorizedCallback();
 
-    event FlashLoanExecuted(address indexed pool, uint256 amount0, uint256 amount1, uint256 fee0, uint256 fee1);
+    /// @notice Emitted when a flash loan is repaid
+    /// @param initiator The caller of `flash`, who paid the fees
+    /// @param pool The pool that lent the tokens
+    /// @param amount0 Borrowed amount of the pool's token0
+    /// @param amount1 Borrowed amount of the pool's token1
+    /// @param fee0 Fee paid in token0
+    /// @param fee1 Fee paid in token1
+    event FlashLoanExecuted(
+        address indexed initiator, address indexed pool, uint256 amount0, uint256 amount1, uint256 fee0, uint256 fee1
+    );
 
+    /// @param _factory Address of the Uniswap V3 factory
     constructor(address _factory) {
+        if (_factory == address(0)) revert ZeroAddress();
         FACTORY = IUniswapV3Factory(_factory);
     }
 
@@ -51,76 +89,80 @@ contract UniswapV3Flash is IUniswapV3FlashCallback {
     // INITIATE FLASH LOAN
     // ═══════════════════════════════════════════════════════════════════════
 
-    /// @notice Request a flash loan from a Uniswap V3 pool
-    /// @dev The pool will call our uniswapV3FlashCallback after sending tokens.
-    /// We must have enough tokens to repay (borrowed + fee) by the end of the callback.
-    ///
-    /// @param token0 First token of the pool
-    /// @param token1 Second token of the pool
-    /// @param fee Pool fee tier (to identify the correct pool)
-    /// @param amount0 Amount of token0 to borrow (0 if not borrowing)
-    /// @param amount1 Amount of token1 to borrow (0 if not borrowing)
-    function flash(address token0, address token1, uint24 fee, uint256 amount0, uint256 amount1) external {
-        // Find the pool address from the factory
-        address pool = FACTORY.getPool(token0, token1, fee);
+    /// @notice Borrow from the pool of `tokenA`/`tokenB` and repay in the same transaction
+    /// @dev The caller must have approved this contract for `quoteFee` of every borrowed token. The tokens can be
+    ///      passed in any order: each amount always refers to the token in the same position.
+    /// @param tokenA One token of the pool
+    /// @param tokenB The other token of the pool
+    /// @param poolFee Fee tier that identifies the pool (500, 3000, 10000, ...)
+    /// @param amountA Amount of `tokenA` to borrow (0 if not borrowing it)
+    /// @param amountB Amount of `tokenB` to borrow (0 if not borrowing it)
+    function flash(address tokenA, address tokenB, uint24 poolFee, uint256 amountA, uint256 amountB)
+        external
+        nonReentrant
+    {
+        if (tokenA == address(0) || tokenB == address(0)) revert ZeroAddress();
+        if (tokenA == tokenB) revert IdenticalTokens();
+        if (amountA == 0 && amountB == 0) revert ZeroAmount();
+
+        // The pool reads `amount0` as its own token0 (the lower address), so sort the amounts with their tokens
+        if (tokenA > tokenB) {
+            (tokenA, tokenB) = (tokenB, tokenA);
+            (amountA, amountB) = (amountB, amountA);
+        }
+
+        address pool = FACTORY.getPool(tokenA, tokenB, poolFee);
         if (pool == address(0)) revert InvalidPool();
+        if (IUniswapV3Pool(pool).liquidity() == 0) revert NoLiquidity();
 
-        // Encode data to pass to the callback (so we know who initiated the flash loan)
-        bytes memory data = abi.encode(msg.sender);
+        bytes memory data = abi.encode(FlashData(msg.sender, tokenA, tokenB, poolFee, amountA, amountB));
 
-        // Request the flash loan — the pool will call our callback next
-        IUniswapV3Pool(pool).flash(address(this), amount0, amount1, data);
+        IUniswapV3Pool(pool).flash(address(this), amountA, amountB, data);
+    }
+
+    /// @notice The fee a pool of tier `poolFee` charges for lending `amount`, rounded up like the pool does
+    /// @param amount Amount to borrow
+    /// @param poolFee Fee tier of the pool
+    /// @return The fee to approve to this contract before calling `flash`
+    function quoteFee(uint256 amount, uint24 poolFee) public pure returns (uint256) {
+        return Math.mulDiv(amount, poolFee, FEE_DENOMINATOR, Math.Rounding.Ceil);
     }
 
     // ═══════════════════════════════════════════════════════════════════════
     // FLASH LOAN CALLBACK
     // ═══════════════════════════════════════════════════════════════════════
 
-    /// @notice Called by the pool after flash-loaned tokens are transferred
-    /// @dev This is where you would implement your flash loan logic:
-    ///   - Arbitrage between DEXs
-    ///   - Liquidate undercollateralized positions
-    ///   - Refinance loans
-    ///   - Self-liquidation
-    ///
-    /// In this example, we simply repay the loan + fee (no profit logic).
-    /// The caller must have pre-funded this contract with enough tokens.
-    ///
-    /// SECURITY: We verify that msg.sender is the expected Uniswap V3 pool
-    /// by recomputing the pool address from the factory. This prevents
-    /// malicious contracts from calling our callback and stealing tokens.
+    /// @notice Called by the pool after it has sent the borrowed tokens to this contract
+    /// @dev SECURITY: only the pool that the factory registers for the data's tokens and tier is accepted. A genuine
+    ///      pool calls this function only on the contract that called its `flash`, so `data` was written by `flash`
+    ///      above and `initiator` really did ask for this loan. Without that check anyone could name a victim as
+    ///      initiator and spend the victim's approval.
+    /// @param fee0 Fee owed to the pool in token0
+    /// @param fee1 Fee owed to the pool in token1
+    /// @param data The `FlashData` encoded by `flash`
     function uniswapV3FlashCallback(uint256 fee0, uint256 fee1, bytes calldata data) external override {
-        // Decode the original caller
-        address caller = abi.decode(data, (address));
+        FlashData memory loan = abi.decode(data, (FlashData));
+        if (msg.sender != FACTORY.getPool(loan.token0, loan.token1, loan.poolFee)) revert UnauthorizedCallback();
 
-        // CRITICAL SECURITY CHECK: Verify the callback is from a legitimate Uniswap V3 pool
-        // We get the pool's token0, token1, and fee, then verify via the factory
-        IUniswapV3Pool pool = IUniswapV3Pool(msg.sender);
-        address token0 = pool.token0();
-        address token1 = pool.token1();
-        uint24 poolFee = pool.fee();
+        emit FlashLoanExecuted(loan.initiator, msg.sender, loan.amount0, loan.amount1, fee0, fee1);
 
-        address expectedPool = FACTORY.getPool(token0, token1, poolFee);
-        if (msg.sender != expectedPool) revert UnauthorizedCallback();
+        // ── FLASH LOAN LOGIC GOES HERE ──
+        // At this point this contract holds the borrowed tokens. This example only repays them.
 
-        // ── YOUR FLASH LOAN LOGIC GOES HERE ──
-        // At this point, this contract has the borrowed tokens.
-        // You could do arbitrage, liquidations, etc.
-        // For this example, we just repay.
+        _repay(loan.token0, loan.initiator, loan.amount0, fee0);
+        _repay(loan.token1, loan.initiator, loan.amount1, fee1);
+    }
 
-        // Calculate total repayment amounts
-        uint256 repay0 = IERC20(token0).balanceOf(address(this));
-        uint256 repay1 = IERC20(token1).balanceOf(address(this));
+    // ═══════════════════════════════════════════════════════════════════════
+    // INTERNAL HELPERS
+    // ═══════════════════════════════════════════════════════════════════════
 
-        // Repay the pool (borrowed amount + fee)
-        // The pool checks that it received at least (borrowed + fee) of each token
-        if (fee0 > 0 || repay0 > 0) {
-            IERC20(token0).transfer(msg.sender, repay0);
-        }
-        if (fee1 > 0 || repay1 > 0) {
-            IERC20(token1).transfer(msg.sender, repay1);
-        }
-
-        emit FlashLoanExecuted(msg.sender, repay0 - fee0, repay1 - fee1, fee0, fee1);
+    /// @dev Returns exactly the borrowed `amount` to the calling pool and moves `fee` from the initiator to it
+    function _repay(address token, address initiator, uint256 amount, uint256 fee) private {
+        if (amount == 0) return;
+        IERC20(token).safeTransfer(msg.sender, amount);
+        // `initiator` is not msg.sender here, but it is the caller of `flash` (see the callback's check)
+        // slither-disable-next-line arbitrary-send-erc20
+        IERC20(token).safeTransferFrom(initiator, msg.sender, fee);
     }
 }
