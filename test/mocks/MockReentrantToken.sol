@@ -2,12 +2,12 @@
 pragma solidity 0.8.24;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
-import {UniswapV3Flash} from "../../src/UniswapV3Flash.sol";
 
-/// @notice ERC-20 whose `transfer` calls back into `UniswapV3Flash` while a loan is in progress, for tests only
+/// @notice ERC-20 whose `transfer` makes one call chosen by the test, to re-enter a contract in the middle of an
+///         operation. The revert of that call is bubbled up
 contract MockReentrantToken is ERC20 {
-    UniswapV3Flash public target;
-    address public otherToken;
+    address public target;
+    bytes public payload;
     bool public attack;
 
     constructor() ERC20("Reentrant", "RE") {}
@@ -16,16 +16,21 @@ contract MockReentrantToken is ERC20 {
         _mint(to, amount);
     }
 
-    function arm(UniswapV3Flash target_, address otherToken_) external {
+    function arm(address target_, bytes calldata payload_) external {
         target = target_;
-        otherToken = otherToken_;
+        payload = payload_;
         attack = true;
     }
 
     function transfer(address to, uint256 value) public override returns (bool) {
         if (attack) {
             attack = false;
-            target.flash(address(this), otherToken, 3000, 1, 0);
+            (bool ok, bytes memory returned) = target.call(payload);
+            if (!ok) {
+                assembly ("memory-safe") {
+                    revert(add(returned, 32), mload(returned))
+                }
+            }
         }
         return super.transfer(to, value);
     }

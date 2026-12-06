@@ -276,7 +276,7 @@ contract UniswapV3FlashTest is Fixture {
         MockReentrantToken evil = new MockReentrantToken();
         MockUniswapV3Pool evilPool = factory.createPool(address(evil), address(token0), FEE_MEDIUM);
         evil.mint(address(evilPool), 1000e18);
-        evil.arm(flasher, address(token0));
+        evil.arm(address(flasher), abi.encodeCall(flasher.flash, (address(evil), address(token0), FEE_MEDIUM, 1, 0)));
 
         vm.prank(alice);
         vm.expectRevert(ReentrancyGuard.ReentrancyGuardReentrantCall.selector);

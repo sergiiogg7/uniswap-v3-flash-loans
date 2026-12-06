@@ -15,7 +15,7 @@ contract MockUniswapV3Pool {
     address public immutable token1;
     uint24 public immutable fee;
     uint128 public liquidity = 1e18;
-    bool private locked;
+    bool public locked;
 
     constructor(address token0_, address token1_, uint24 fee_) {
         token0 = token0_;
