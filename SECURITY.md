@@ -1,0 +1,72 @@
+# Security
+
+## Status
+
+Educational project based on a course exercise. **It has not been audited** by any external party and is not meant to hold real funds. The review described here was done by the author with tests, mutation checks and Slither. It is not deployed on a public network.
+
+## Measures in place
+
+| Measure | Where |
+|---|---|
+| The callback only accepts the pool the factory registers for the loan's pair and tier | `uniswapV3FlashCallback` (`UnauthorizedCallback`) |
+| The payer of the fees is always the caller of `flash` | `flash` writes `msg.sender` into the callback data |
+| Exact repayment of the borrowed amount, never the contract's balance | `_repay` |
+| `SafeERC20` for every transfer | `_repay` |
+| `ReentrancyGuard` (`nonReentrant`) | `flash` |
+| Amounts sorted together with their tokens | `flash` |
+| Zero addresses, identical tokens and empty loans rejected | `ZeroAddress`, `IdenticalTokens`, `ZeroAmount` |
+| Missing pool and pool without liquidity rejected | `InvalidPool`, `NoLiquidity` |
+| No owner and no admin function | whole contract |
+| Custom errors only, no `require` with strings | whole contract |
+
+## Why the callback is safe
+
+A Uniswap V3 pool calls `uniswapV3FlashCallback` only on the contract that called its `flash`. This contract calls `pool.flash` only from `flash`, which puts `msg.sender` in the data. So when the caller of the callback is a genuine pool, the data was written by `flash` and the payer asked for the loan. A caller that is not the pool named by the data is rejected, and the check asks the factory, never the caller.
+
+Creating Uniswap pools is permissionless, so a genuine pool may hold a malicious token. Such a pool can only be used by someone who calls `flash` on it, who pays with their own funds, and its token cannot re-enter `flash`.
+
+## Invariants
+
+Checked by `test/invariant/UniswapV3FlashInvariant.t.sol` after random sequences of loans by several users, in either token order, mixed with donations to the contract:
+
+1. **The contract holds only what was donated to it.** Loans add nothing and take nothing.
+2. **The pool gains exactly the fees** of all the loans.
+3. **The users pay exactly the fees**, between them.
+
+The tests were checked against deliberate mutations of the contract, and each one makes them fail: repaying the whole balance, removing the callback check, not sorting the amounts, removing the reentrancy guard and rounding the quoted fee down.
+
+## Issues found and their status
+
+Found by reading the original course code. All fixed unless noted.
+
+| # | Issue | Status |
+|---|---|---|
+| 1 | Anyone could empty the contract's balance: the callback sent all of it to the pool, and an attacker's own pool would hand it to the attacker as fees | Fixed: exact repayment |
+| 2 | Overfunding the contract donated the surplus to the liquidity providers | Fixed: exact repayment, and the contract no longer needs funding |
+| 3 | No `SafeERC20`: tokens that return nothing (USDT) made the loan revert | Fixed. Tested with a USDT-like mock and with the real USDT on a mainnet fork |
+| 4 | The contract had to be funded in an earlier transaction, with no way to get tokens back | Fixed: the fee is taken from the caller inside the loan |
+| 5 | Passing the tokens in the reverse order borrowed the other token | Fixed: amounts are sorted with their tokens |
+| 6 | The event reported wrong borrowed amounts | Fixed: real amounts, and the initiator is indexed |
+| 7 | No reentrancy guard | Fixed |
+| 8 | The callback called the unverified caller before checking it | Fixed: only the factory is queried |
+| 9 | Missing validation, and the fee documented as rounded down | Fixed |
+
+## Accepted limitations
+
+- **No rescue function.** Tokens sent directly to the contract cannot be recovered. No loan spends them. This is deliberate: an owner and a rescue function would add an admin attack surface to a contract that otherwise has none.
+- **Fee-on-transfer and rebasing tokens are not supported.** With a fee-on-transfer token the contract receives less than it borrowed and the whole transaction reverts.
+- **Anyone can call `flash`.** They pay their own fees, so there is nothing to protect.
+- **Leave only the approval you need.** The contract can only move your tokens when you call `flash` yourself, but approving exactly `quoteFee` is still the good habit.
+- **`quoteFee` assumes the tier is the pool's fee**, which is how Uniswap V3 identifies pools. The protocol fee does not change what the borrower pays.
+- **No use of the borrowed funds yet.** Any logic added inside the callback (arbitrage, liquidation) changes this analysis and has to be reviewed again.
+
+## Static analysis
+
+Slither (`--exclude-dependencies --config-file slither.config.json`) reports 0 findings. Two detectors are silenced inline, each with its reason:
+
+- `arbitrary-send-erc20` on the fee transfer: the payer is not `msg.sender` inside the callback, but it is the caller of `flash` (see "Why the callback is safe").
+- `naming-convention` on `FACTORY`: Foundry's linter wants SCREAMING_SNAKE_CASE for immutables and Slither wants mixedCase.
+
+## Reporting a vulnerability
+
+Use GitHub's private vulnerability reporting (Security tab, "Report a vulnerability"). Please do not open a public issue for a security problem.
